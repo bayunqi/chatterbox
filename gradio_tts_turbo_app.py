@@ -1,10 +1,22 @@
+import argparse
 import random
+import threading
 import numpy as np
 import torch
 import gradio as gr
 from chatterbox.tts_turbo import ChatterboxTurboTTS
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+def default_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+DEVICE = default_device()
+_MODEL = None
+_MODEL_LOCK = threading.Lock()
 
 EVENT_TAGS = [
     "[clear throat]", "[sigh]", "[shush]", "[cough]", "[groan]",
@@ -68,16 +80,23 @@ INSERT_TAG_JS = """
 
 def set_seed(seed: int):
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
     random.seed(seed)
     np.random.seed(seed)
 
 
 def load_model():
-    print(f"Loading Chatterbox-Turbo on {DEVICE}...")
-    model = ChatterboxTurboTTS.from_pretrained(DEVICE)
-    return model
+    global _MODEL
+    if _MODEL is not None:
+        return _MODEL
+
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            print(f"Loading Chatterbox-Turbo on {DEVICE}...")
+            _MODEL = ChatterboxTurboTTS.from_pretrained(DEVICE)
+        return _MODEL
 
 
 def generate(
@@ -93,7 +112,7 @@ def generate(
         norm_loudness
 ):
     if model is None:
-        model = ChatterboxTurboTTS.from_pretrained(DEVICE)
+        model = load_model()
 
     if seed_num != 0:
         set_seed(int(seed_num))
@@ -160,8 +179,6 @@ with gr.Blocks(title="Chatterbox Turbo", css=CUSTOM_CSS) as demo:
                 min_p = gr.Slider(0.00, 1.00, step=0.01, label="Min P (Set to 0 to disable)", value=0.00)
                 norm_loudness = gr.Checkbox(value=True, label="Normalize Loudness (-27 LUFS)")
 
-    demo.load(fn=load_model, inputs=[], outputs=model_state)
-
     run_btn.click(
         fn=generate,
         inputs=[
@@ -179,8 +196,29 @@ with gr.Blocks(title="Chatterbox Turbo", css=CUSTOM_CSS) as demo:
         outputs=audio_output,
     )
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run the Chatterbox Turbo Gradio app.")
+    parser.add_argument("--server_name", default="127.0.0.1")
+    parser.add_argument("--server_port", type=int, default=7860)
+    parser.add_argument("--share", action="store_true")
+    parser.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
+    parser.add_argument("--preload", action="store_true", help="Load the model before serving requests.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    if args.device != "auto":
+        DEVICE = args.device
+
+    if args.preload:
+        load_model()
+
     demo.queue(
         max_size=50,
         default_concurrency_limit=1,
-    ).launch(share=True)
+    ).launch(
+        server_name=args.server_name,
+        server_port=args.server_port,
+        share=args.share,
+    )
